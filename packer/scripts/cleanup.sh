@@ -10,6 +10,12 @@ export DEBIAN_FRONTEND=noninteractive
 
 fail() { echo "BAKE ABORT: $*" >&2; exit 1; }
 
+# Packer's shell provisioner runs as the SSH user (ubuntu) by default, which
+# would fail confusingly later on the apt locks. Fail fast and say why.
+if [ "$(id -u)" -ne 0 ]; then
+  fail "cleanup.sh must run as root — Packer: upload it, then 'sudo bash <path>'"
+fi
+
 # ---------------------------------------------------------------------------
 # 1. The software stack must be present
 # ---------------------------------------------------------------------------
@@ -76,7 +82,10 @@ rm -rf /home/ubuntu/.hermes/logs/* /home/ubuntu/.hermes/sessions/* \
 
 find /var/log -type f -exec truncate -s 0 {} + 2>/dev/null || true
 rm -f /home/ubuntu/.bash_history /root/.bash_history
+# This script lives outside /tmp precisely so the wipe below cannot unlink it
+# mid-run; remove it explicitly instead.
 rm -rf /tmp/* /var/tmp/*
+rm -f /home/ubuntu/hermes_cleanup.sh
 
 # cloud-init: make the first boot from the AMI a clean, full first boot.
 cloud-init clean --logs --seed --machine-id
