@@ -141,6 +141,78 @@ credentials (`admin` + `hermes_dashboard_password`).
 The dashboard now binds `0.0.0.0`; ufw still allows only `wg0`, `tailscale0`,
 and the WG handshake port, so nothing is exposed publicly.
 
+## Custom AMI (fast boot)
+
+Every boot runs the whole of `templates/user_data_body.sh` as cloud-init
+user-data, and none of it is cached: on a fresh instance that is **~6 min 50 s**
+of userspace boot (`systemd-analyze`), and the installs are almost all of it.
+
+| Phase | What it installs | ~time |
+|---|---|---|
+| 1 | apt packages, AWS CLI v2, Tailscale, WireGuard, ufw, spot handler | 220 s |
+| 2 | Hermes Agent (node, python, uv, ripgrep, ffmpeg, cua-driver, web-UI build) | 160 s |
+| 3b / 4 | Session Manager plugin, MCP binaries, SSM secrets + config | 15 s |
+
+`packer/` bakes that stack into an AMI, so a spot replacement only has to
+configure the instance (mount `/data`, WireGuard, Tailscale, ufw, secrets,
+services) — seconds instead of minutes. The boot script stays the single source
+of truth: Packer runs the same script in bake mode (`HERMES_BAKE=1`), and every
+install step is guarded on "already present", so a boot from the baked AMI skips
+it. On this box that guard turns the whole install phase into a 0.7 s no-op.
+
+### What is baked, and what never is
+
+Baked (all of it on the ephemeral root volume): apt packages, AWS CLI v2,
+Tailscale, the Session Manager plugin, `hermes-spot-handler`, the two MCP
+binaries, and the whole Hermes install — `~/.hermes/hermes-agent`, the bundled
+node/python/uv/ripgrep/ffmpeg/cua-driver, and the built web UI.
+
+Never baked: any secret (the SSM values are still fetched at boot), `/data`
+(`HERMES_HOME`, sessions, cron, kanban, the Tailscale node key, WireGuard
+config), the systemd units, `config.yaml` / `.env` / `SOUL.md`, and the EIP
+association. `packer/scripts/cleanup.sh` asserts all of that before
+snapshotting and aborts the build if a credential or a boot-path file is present.
+
+### Build the AMI
+
+Needs [Packer](https://developer.hashicorp.com/packer) (`brew install packer`)
+and AWS credentials that may create an instance and an AMI — the Hermes instance
+role deliberately cannot, so this runs from the Mac.
+
+```sh
+packer init packer/
+packer build -var "subnet_id=$(terraform output -raw subnet_id)" packer/
+```
+
+~5 minutes; it prints the new AMI id. The image is named
+`hermes-baked-<timestamp>` and tagged `Project=hermes`.
+
+### Point Terraform at it
+
+```sh
+# terraform.tfvars
+ami_id = "ami-0123456789abcdef0"
+```
+
+```sh
+terraform apply
+aws autoscaling start-instance-refresh \
+  --region ap-south-1 --auto-scaling-group-name hermes-asg
+```
+
+`terraform apply` alone updates the launch template but not the running
+instance; the ASG refresh is what boots the new AMI. Check
+`terraform output launch_template_ami_id` before and `systemd-analyze` on the
+box after. Leaving `ami_id = ""` keeps the old behaviour (latest Canonical
+Ubuntu 24.04 arm64, full install every boot).
+
+### Re-baking
+
+The AMI pins whatever lives on the root volume — above all the Hermes Agent
+release and the MCP binaries. `hermes update` still works on the box, but a spot
+replacement resets the root volume to the AMI, so the way to move forward is to
+re-bake (and re-run the ASG refresh). Nothing on `/data` is affected.
+
 ## Notes / decisions baked in
 
 - **Single AZ** (`availability_zone`): forced by the SQLite-on-EBS requirement.
@@ -158,8 +230,8 @@ and the WG handshake port, so nothing is exposed publicly.
 
 ## Publishing this repo
 
-Safe to commit: all `.tf` files, `templates/`, `terraform.tfvars.example`,
-`.gitignore`, `.terraform.lock.hcl`.
+Safe to commit: all `.tf` files, `templates/`, `packer/`,
+`terraform.tfvars.example`, `.gitignore`, `.terraform.lock.hcl`.
 
 Never committed (gitignored): `terraform.tfvars`, `*.tfstate*`, `*.key`,
 `.terraform/`.

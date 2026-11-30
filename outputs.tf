@@ -62,3 +62,13 @@ output "subnet_id" {
   description = "Public subnet ID"
   value       = aws_subnet.public.id
 }
+
+output "launch_template_ami_id" {
+  description = "AMI the launch template will boot (the baked image when var.ami_id is set, else latest Canonical Ubuntu)"
+  value       = var.ami_id != "" ? var.ami_id : data.aws_ami.ubuntu.id
+}
+
+output "packer_build_command" {
+  description = "Command that builds the baked AMI (run from the repo root; needs Packer)"
+  value       = "packer build -var \"subnet_id=${aws_subnet.public.id}\" packer/"
+}
