@@ -88,3 +88,14 @@ variable "tailscale_hostname" {
   type        = string
   default     = "hermes-box"
 }
+
+variable "ami_id" {
+  description = <<-EOT
+    AMI for the launch template. Leave empty to launch the latest Canonical
+    Ubuntu 24.04 arm64 image (every boot then installs the full software stack,
+    ~6 minutes). Set it to a "hermes-baked-*" AMI (see packer/) for a boot that
+    reuses the pre-installed stack and comes up in well under a minute.
+  EOT
+  type        = string
+  default     = ""
+}

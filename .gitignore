@@ -18,6 +18,11 @@ override.tf.json
 *_override.tf
 *_override.tf.json
 
+# --- packer build artifacts (the templates themselves ARE committed) ---
+packer_cache/
+packer-manifest.json
+*.pkr.hcl.json
+
 push_secrets.sh
 
 .DS_Store

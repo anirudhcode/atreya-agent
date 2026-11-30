@@ -8,14 +8,155 @@ for i in $(seq 1 30); do
   sleep 10
 done
 
-apt-get update
-apt-get install -y wireguard jq ufw unzip libatomic1
+# ===========================================================================
+# Software install — shared by the AMI bake and by every boot.
+#
+# Each step is guarded on "already present", so a boot from a baked AMI (see
+# packer/) skips it in milliseconds while a boot from a plain Canonical image
+# installs everything exactly as before. The same functions run at image-build
+# time with HERMES_BAKE=1 to populate the AMI.
+# ===========================================================================
 
-# AWS CLI v2 (not in Ubuntu 24.04 repos)
-curl -fsSL "https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip" -o /tmp/awscliv2.zip
-unzip -oq /tmp/awscliv2.zip -d /tmp 
-/tmp/aws/install --update
-rm -rf /tmp/awscliv2.zip /tmp/aws
+install_packages() {
+  # libxi6 is required by cua-driver.
+  local missing=0 p
+  for p in wireguard jq ufw unzip libatomic1 git libxi6; do
+    if ! dpkg -s "$p" >/dev/null 2>&1; then missing=1; fi
+  done
+  if [ "$missing" = 1 ]; then
+    apt-get update
+    apt-get install -y wireguard jq ufw unzip libatomic1 git libxi6
+  fi
+}
+
+install_awscli() {
+  if command -v aws >/dev/null 2>&1; then return 0; fi
+  # AWS CLI v2 (not in Ubuntu 24.04 repos)
+  curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 300 \
+    "https://awscli.amazonaws.com/awscli-exe-linux-aarch64.zip" -o /tmp/awscliv2.zip
+  unzip -oq /tmp/awscliv2.zip -d /tmp
+  /tmp/aws/install --update
+  rm -rf /tmp/awscliv2.zip /tmp/aws
+}
+
+install_tailscale() {
+  if command -v tailscale >/dev/null 2>&1; then return 0; fi
+  # The repo is added by hand instead of `curl install.sh | sh`: the installer
+  # makes single, retry-less requests to pkgs.tailscale.com (a reset connection
+  # aborts the whole boot), and pipes the signing key into tee without pipefail,
+  # so a failed fetch leaves an empty keyring and apt dies later with NO_PUBKEY.
+  local TS_REPO
+  TS_REPO="https://pkgs.tailscale.com/stable/ubuntu/$(. /etc/os-release && echo "$VERSION_CODENAME")"
+  curl -fsSL --retry 10 --retry-all-errors --retry-delay 5 --connect-timeout 10 \
+    "$TS_REPO.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+  chmod 0644 /usr/share/keyrings/tailscale-archive-keyring.gpg
+  gpg --show-keys /usr/share/keyrings/tailscale-archive-keyring.gpg | grep -q 458CA832957F5868 \
+    || { echo "tailscale signing key download is invalid"; exit 1; }
+  curl -fsSL --retry 10 --retry-all-errors --retry-delay 5 --connect-timeout 10 \
+    "$TS_REPO.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list
+  for i in $(seq 1 5); do
+    apt-get update && apt-get install -y tailscale && break
+    [ "$i" -eq 5 ] && { echo "tailscale install failed"; exit 1; }
+    sleep 10
+  done
+}
+
+install_spot_handler() {
+  if [ -x /usr/local/bin/hermes-spot-handler ]; then return 0; fi
+  # Timeouts + retries: the first connection right after `ufw enable` can stall forever.
+  curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 120 \
+    "https://github.com/anirudhcode/hermes-spot-handler/releases/latest/download/hermes-spot-handler-linux-arm64" \
+    -o /usr/local/bin/hermes-spot-handler
+  chmod 755 /usr/local/bin/hermes-spot-handler
+}
+
+install_hermes() {
+  # The code lives on the ephemeral root, so it is baked into the AMI. On a
+  # baked image this is a no-op; on a plain Canonical image it installs once.
+  # Set HERMES_FORCE_INSTALL=1 to pull the latest release on boot instead.
+  if [ "${HERMES_FORCE_INSTALL:-0}" = 1 ] \
+     || [ ! -x /home/ubuntu/.local/bin/hermes ] \
+     || [ ! -d /home/ubuntu/.hermes/hermes-agent ]; then
+    if ! sudo -iu ubuntu bash <<'HERMES_INSTALL'
+set -euxo pipefail
+curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --skip-browser
+HERMES_INSTALL
+    then
+      echo "WARNING: hermes installer exited non-zero; see output above" >&2
+    fi
+  fi
+
+  [ -x /home/ubuntu/.local/bin/hermes ] || { echo "hermes launcher missing, aborting" >&2; exit 1; }
+
+  # Make the launcher available system-wide
+  ln -sf /home/ubuntu/.local/bin/hermes /usr/local/bin/hermes
+
+  # The installer bundles node privately under ~/.hermes/tools/node-<ver>-linux-arm64/
+  # The version is in the path, so resolve it with a glob (newest wins).
+  # NOTE: the installer now builds the web UI itself — no manual `npm run build`.
+  local NODE_DIR
+  NODE_DIR=$(ls -d /home/ubuntu/.hermes/tools/node-*-linux-arm64 2>/dev/null | sort -V | tail -1)
+  if [ -n "$NODE_DIR" ] && [ -x "$NODE_DIR/bin/node" ]; then
+    ln -sf "$NODE_DIR/bin/node" /usr/local/bin/node
+    ln -sf "$NODE_DIR/bin/npm" /usr/local/bin/npm
+    ln -sf "$NODE_DIR/bin/npx" /usr/local/bin/npx
+  else
+    echo "WARNING: bundled node not found under ~/.hermes/tools/" >&2
+  fi
+}
+
+install_session_manager_plugin() {
+  if command -v session-manager-plugin >/dev/null 2>&1; then return 0; fi
+  local SMP_BASE RPM_DIR DEB_DIR
+  SMP_BASE=https://s3.amazonaws.com/session-manager-downloads/plugin/latest
+  case "$(uname -m)" in
+    x86_64)  RPM_DIR=linux_64bit;  DEB_DIR=ubuntu_64bit ;;
+    aarch64) RPM_DIR=linux_arm64;  DEB_DIR=ubuntu_arm64 ;;
+    *) echo "unsupported arch $(uname -m)"; exit 1 ;;
+  esac
+  if command -v dpkg >/dev/null 2>&1; then
+    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 \
+      -o /tmp/session-manager-plugin.deb "$SMP_BASE/$DEB_DIR/session-manager-plugin.deb"
+    dpkg -i /tmp/session-manager-plugin.deb
+  else
+    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 \
+      -o /tmp/session-manager-plugin.rpm "$SMP_BASE/$RPM_DIR/session-manager-plugin.rpm"
+    (command -v dnf >/dev/null && dnf install -y /tmp/session-manager-plugin.rpm) || yum install -y /tmp/session-manager-plugin.rpm
+  fi
+  session-manager-plugin --version
+}
+
+install_mcp_binaries() {
+  local b
+  for b in postman plane; do
+    if [ -x "/usr/local/bin/hermes-$b-mcp" ]; then continue; fi
+    curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 \
+      "https://github.com/anirudhcode/hermes-$b-mcp/releases/latest/download/hermes-$b-mcp-linux-arm64" \
+      -o "/usr/local/bin/hermes-$b-mcp"
+    chmod 755 "/usr/local/bin/hermes-$b-mcp"
+  done
+}
+
+# ---- image-build mode: install the software stack, then stop ----
+# Invoked by packer/ (HERMES_BAKE=1). No /data, no SSM, no config, no services.
+if [ "${HERMES_BAKE:-0}" = "1" ]; then
+  install_packages
+  install_awscli
+  install_tailscale
+  install_spot_handler
+  install_hermes
+  install_session_manager_plugin
+  install_mcp_binaries
+  echo "hermes bake complete"
+  exit 0
+fi
+
+# ===========================================================================
+# Boot path — configure THIS instance and start its services.
+# ===========================================================================
+
+install_packages
+install_awscli
 
 # ---- instance identity (IMDSv2) ----
 TOKEN=$(curl -sX PUT "http://169.254.169.254/latest/api/token" \
@@ -174,7 +315,7 @@ systemctl restart wg-quick@wg0
 # traversal + DERP relay). Node identity lives on /data so the same node — and
 # its MagicDNS name — survives spot replacement. The auth key is a reusable,
 # non-expiring key stored in SSM (same pattern as the other secrets).
-curl -fsSL https://tailscale.com/install.sh | sh
+install_tailscale
 
 mkdir -p /data/tailscale
 # Persist tailscaled state on /data. The package unit hardcodes
@@ -215,11 +356,7 @@ ufw allow in on tailscale0
 ufw --force enable
 
 # ---- spot interruption handler ----
-# Timeouts + retries: the first connection right after `ufw enable` can stall forever.
-curl -fsSL --retry 5 --retry-all-errors --connect-timeout 10 --max-time 120 \
-  "https://github.com/anirudhcode/hermes-spot-handler/releases/latest/download/hermes-spot-handler-linux-arm64" \
-  -o /usr/local/bin/hermes-spot-handler
-chmod 755 /usr/local/bin/hermes-spot-handler
+install_spot_handler
 
 cat > /data/hermes/spot-handler.env <<EOF
 QUEUE_URL=$SPOT_QUEUE_URL
@@ -261,34 +398,9 @@ echo "hermes phase-1 bootstrap complete"
 # Phase 2: Hermes Agent — install, configure Fireworks, dashboard
 # ===========================================================================
 
-# ---- install Hermes Agent (re-runs every boot; code lives on ephemeral root vol) ----
-apt-get install -y git libxi6   # libxi6: required by cua-driver
-
-if ! sudo -iu ubuntu bash <<'HERMES_INSTALL'
-set -euxo pipefail
-curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash -s -- --skip-browser
-HERMES_INSTALL
-then
-  echo "WARNING: hermes installer exited non-zero; see output above" >&2
-fi
-
-[ -x /home/ubuntu/.local/bin/hermes ] || { echo "hermes launcher missing, aborting" >&2; exit 1; }
-
-# Make the launcher available system-wide
-ln -sf /home/ubuntu/.local/bin/hermes /usr/local/bin/hermes
-
-# The installer bundles node privately under ~/.hermes/tools/node-<ver>-linux-arm64/
-# The version is in the path, so resolve it with a glob (newest wins).
-NODE_DIR=$(ls -d /home/ubuntu/.hermes/tools/node-*-linux-arm64 2>/dev/null | sort -V | tail -1)
-if [ -n "$NODE_DIR" ] && [ -x "$NODE_DIR/bin/node" ]; then
-  ln -sf "$NODE_DIR/bin/node" /usr/local/bin/node
-  ln -sf "$NODE_DIR/bin/npm" /usr/local/bin/npm
-  ln -sf "$NODE_DIR/bin/npx" /usr/local/bin/npx
-else
-  echo "WARNING: bundled node not found under ~/.hermes/tools/" >&2
-fi
-
-# NOTE: the installer now builds the web UI itself — no manual `npm run build` needed.
+# ---- install Hermes Agent (code lives on the ephemeral root vol; on a baked
+# ---- AMI this is a no-op, on a plain Canonical image it installs once) ----
+install_hermes
 
 # ---- persistent HERMES_HOME on /data (survives spot replacement) ----
 HERMES_HOME=/data/hermes/hermes-home
@@ -662,20 +774,7 @@ echo "hermes phase-3 bootstrap complete"
 # ===========================================================================
 
 # --- Session Manager plugin ---
-SMP_BASE=https://s3.amazonaws.com/session-manager-downloads/plugin/latest
-case "$(uname -m)" in
-  x86_64)  RPM_DIR=linux_64bit;  DEB_DIR=ubuntu_64bit ;;
-  aarch64) RPM_DIR=linux_arm64;  DEB_DIR=ubuntu_arm64 ;;
-  *) echo "unsupported arch $(uname -m)"; exit 1 ;;
-esac
-if command -v dpkg >/dev/null 2>&1; then
-  curl -fsSLo /tmp/session-manager-plugin.deb "$SMP_BASE/$DEB_DIR/session-manager-plugin.deb"
-  dpkg -i /tmp/session-manager-plugin.deb
-else
-  curl -fsSLo /tmp/session-manager-plugin.rpm "$SMP_BASE/$RPM_DIR/session-manager-plugin.rpm"
-  (command -v dnf >/dev/null && dnf install -y /tmp/session-manager-plugin.rpm) || yum install -y /tmp/session-manager-plugin.rpm
-fi
-session-manager-plugin --version
+install_session_manager_plugin
 # --- end Session Manager plugin ---
 
 
@@ -702,7 +801,8 @@ region = ap-south-1
 EOF
 chmod 644 /etc/aws/config
 
-echo 'AWS_CONFIG_FILE=/etc/aws/config' >> /etc/environment
+grep -q '^AWS_CONFIG_FILE=/etc/aws/config$' /etc/environment \
+  || echo 'AWS_CONFIG_FILE=/etc/aws/config' >> /etc/environment
 echo 'export AWS_CONFIG_FILE=/etc/aws/config' > /etc/profile.d/aws-config.sh
 # --- end AtreyaAccessRole profile ---
 
@@ -731,13 +831,7 @@ PLANE_PERSONAL_API_KEY=$(aws ssm get-parameter --name "$PLANE_PERSONAL_API_KEY_S
 
 
 # ---- MCP server binaries (hermes-postman-mcp, hermes-plane-mcp) ----
-curl -fsSL "https://github.com/anirudhcode/hermes-postman-mcp/releases/latest/download/hermes-postman-mcp-linux-arm64" \
-  -o /usr/local/bin/hermes-postman-mcp
-chmod 755 /usr/local/bin/hermes-postman-mcp
-
-curl -fsSL "https://github.com/anirudhcode/hermes-plane-mcp/releases/latest/download/hermes-plane-mcp-linux-arm64" \
-  -o /usr/local/bin/hermes-plane-mcp
-chmod 755 /usr/local/bin/hermes-plane-mcp
+install_mcp_binaries
 
 # ---- GitHub MCP in config.yaml (idempotent) ----
 if ! grep -q 'mcp_servers:' "$HERMES_HOME/config.yaml"; then
