@@ -433,6 +433,10 @@ timezone: Asia/Kolkata
 
 display:
   tool_progress: "new"
+  platforms:
+    slack:
+      tool_progress: false
+      interim_assistant_messages: false
 CONF
   chown ubuntu:ubuntu "$HERMES_HOME/config.yaml"
   chmod 600 "$HERMES_HOME/config.yaml"
