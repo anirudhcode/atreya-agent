@@ -107,19 +107,27 @@ build {
   name    = "hermes-baked"
   sources = ["source.amazon-ebs.hermes"]
 
-  # The image is populated by the same script the box boots from, in bake mode:
-  # HERMES_BAKE=1 installs the software stack and exits before any /data mount,
-  # SSM secret fetch, config write, or service start.
+  # Both scripts are uploaded and then run with an explicit `sudo`. The shell
+  # provisioner's default execute_command runs as the SSH user (ubuntu), NOT
+  # root — and cleanup.sh needs root for apt, cloud-init and ssh-key work.
   provisioner "file" {
     source      = "${path.root}/../templates/user_data_body.sh"
     destination = "/tmp/hermes_bake.sh"
   }
 
+  provisioner "file" {
+    source      = "${path.root}/scripts/cleanup.sh"
+    destination = "/home/ubuntu/hermes_cleanup.sh"
+  }
+
+  # The image is populated by the same script the box boots from, in bake mode:
+  # HERMES_BAKE=1 installs the software stack and exits before any /data mount,
+  # SSM secret fetch, config write, or service start.
   provisioner "shell" {
     inline = ["sudo HERMES_BAKE=1 bash /tmp/hermes_bake.sh"]
   }
 
   provisioner "shell" {
-    scripts = ["${path.root}/scripts/cleanup.sh"]
+    inline = ["sudo bash /home/ubuntu/hermes_cleanup.sh"]
   }
 }
