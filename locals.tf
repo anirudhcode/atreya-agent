@@ -2,9 +2,6 @@ locals {
   user_data_header = templatefile("${path.module}/templates/user_data_header.tftpl", {
     DATA_VOLUME_NAME      = aws_ebs_volume.data.tags["Name"]
     EIP_ALLOC_ID          = aws_eip.hermes.id
-    WG_LISTEN_PORT        = var.wireguard_listen_port
-    WG_CLIENT_PUBKEY      = var.wireguard_client_pubkey
-    WG_SERVER_PRIVKEY_SSM = aws_ssm_parameter.wg_server_privkey.name
     SPOT_QUEUE_URL        = aws_sqs_queue.spot_interruption.url
     ASG_NAME              = "${var.project}-asg"
 

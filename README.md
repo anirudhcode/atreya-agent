@@ -1,55 +1,42 @@
 # Hermes — Phase 1 Infrastructure
 
 Spot-only Graviton instance in `ap-south-1`, single AZ, persistent `/data` EBS
-volume, WireGuard-only access, spot-interruption plumbing (EventBridge → SQS +
-ASG lifecycle hook). The Go interruption consumer is Phase 1 step 6 (next).
+volume, no inbound access (SSM Session Manager for shell, Tailscale for the
+dashboard), spot-interruption plumbing (EventBridge → SQS + ASG lifecycle hook).
+The Go interruption consumer is Phase 1 step 6 (next).
 
 ## One-time setup
 
-### 1. WireGuard keys
-
-```sh
-# server keypair
-wg genkey | tee /dev/stderr | wg pubkey > server_public.key
-# ^ prints the private key to stderr. Copy it. You'll paste it into SSM in step 3.
-
-# Mac keypair (private stays on the Mac; public goes to terraform.tfvars)
-wg genkey | tee mac_private.key | wg pubkey > mac_public.key
-```
-
-Do not save the server private key to a file. If you already did, delete it
-after step 3.
-
-### 2. terraform.tfvars
-
-Both values here are PUBLIC keys.
+### 1. terraform.tfvars
 
 ```sh
 cp terraform.tfvars.example terraform.tfvars
-# set ssh_public_key          = contents of ~/.ssh/id_ed25519.pub
-# set wireguard_client_pubkey = contents of mac_public.key
+# set hermes_dashboard_password -- the only value that is itself a secret
 ```
 
-### 3. Apply + seed the secret
+### 2. Apply + seed the secrets
 
 ```sh
 terraform init
 terraform apply
 ```
 
-Terraform creates the SSM parameter with a placeholder. Now push the real key:
+Terraform creates every SSM parameter as a *shell* with a placeholder value
+(`ignore_changes = [value]`, so Terraform never manages the real value). Push the
+real values out-of-band, e.g.:
 
 ```sh
 aws ssm put-parameter \
   --region ap-south-1 \
-  --name '/hermes/wireguard/server_private_key' \
+  --name '/hermes/fireworks/api_key' \
   --type SecureString \
   --key-id alias/hermes-secrets \
   --overwrite \
-  --value '<paste server private key>'
+  --value '<fireworks api key>'
+# ...and the rest: /hermes/mcp/* and /hermes/tailscale/auth_key
 ```
 
-Then cycle the ASG so the first instance boots with the real key:
+Then cycle the ASG so the first instance boots with the real values:
 
 ```sh
 aws autoscaling start-instance-refresh \
@@ -57,34 +44,21 @@ aws autoscaling start-instance-refresh \
   --auto-scaling-group-name hermes-asg
 ```
 
-The private key now exists only in SSM (encrypted with the project CMK). It
-never enters Terraform state, tfvars, the repo, or any local file.
+The values now exist only in SSM (encrypted with the project CMK). They never
+enter Terraform state, tfvars, the repo, or any local file.
 
-Note the `wireguard_endpoint` output (`<EIP>:51820`).
+## Access (Phase 1 exit criteria)
 
-### 4. Mac WireGuard config
-
-`/opt/homebrew/etc/wireguard/wg0.conf` (or import via the WireGuard app):
-
-```ini
-[Interface]
-Address = 10.0.0.2/24
-PrivateKey = <contents of mac_private.key>
-
-[Peer]
-PublicKey = <contents of server_public.key>
-Endpoint = <EIP>:51820
-AllowedIPs = 10.0.0.0/24        # split tunnel: only the WG subnet
-PersistentKeepalive = 25
-```
-
-Bring it up: `sudo wg-quick up wg0` (launchd autostart is Phase 6).
-
-## Verify (Phase 1 exit criteria)
+The security group has **no ingress rules** and ufw allows only the Tailscale
+interface: there is no open port and no SSH key pair. Two outbound-initiated
+paths in:
 
 ```sh
-ping 10.0.0.1                    # server WG address
-ssh ubuntu@10.0.0.1              # SSH only works through the tunnel
+# shell: SSM Session Manager (no key pair, no open port)
+aws ssm start-session --region ap-south-1 --target <instance-id>
+
+# dashboard: over Tailscale
+open http://hermes-box.<tailnet>.ts.net:9119
 ```
 
 On the box, confirm the persistent volume mounted:
@@ -97,20 +71,19 @@ df -h /data                      # ext4 on the attached EBS volume
 survives the replacement:
 
 ```sh
-ssh ubuntu@10.0.0.1 'echo alive > /data/marker && cat /data/marker'
+aws ssm start-session --region ap-south-1 --target <instance-id>
+#   in the session:  echo alive > /data/marker && cat /data/marker
 aws autoscaling terminate-instance-in-auto-scaling-group \
   --instance-id <id> --no-should-decrement-desired-capacity
-# wait for the replacement, tunnel reconnects to the same EIP
-ssh ubuntu@10.0.0.1 'cat /data/marker'   # -> alive
+# wait for the replacement, then read the marker back the same way -> alive
 ```
 
-## Tailscale (reliable private access)
+## Tailscale (dashboard access)
 
-WireGuard needs a reachable peer endpoint and breaks when the Mac roams; and
-the security group + host firewall already block all public inbound except
-`51820/udp`, so WG is the only way in — a single point of failure. Tailscale
-adds a second, self-healing path (NAT traversal + DERP relay) with no inbound
-port and no security-group change.
+With WireGuard retired there is no inbound port and no SSH key: SSM Session
+Manager covers shell access, and Tailscale covers the dashboard. Tailscale needs
+no inbound port and no security-group change (NAT traversal + DERP relay), which
+is why it replaced WireGuard as the way in.
 
 Provisioning installs Tailscale and rejoins the tailnet on every boot using a
 reusable, non-expiring auth key from SSM. Node identity lives on `/data`, so
@@ -138,8 +111,8 @@ app: **Settings -> Gateways -> Add -> Remote gateway** ->
 `http://hermes-box.<tailnet>.ts.net:9119`, signing in with the dashboard
 credentials (`admin` + `hermes_dashboard_password`).
 
-The dashboard now binds `0.0.0.0`; ufw still allows only `wg0`, `tailscale0`,
-and the WG handshake port, so nothing is exposed publicly.
+The dashboard binds `0.0.0.0`; ufw allows only the `tailscale0` interface, so
+nothing is exposed publicly.
 
 ## Custom AMI (fast boot)
 
@@ -149,12 +122,12 @@ of userspace boot (`systemd-analyze`), and the installs are almost all of it.
 
 | Phase | What it installs | ~time |
 |---|---|---|
-| 1 | apt packages, AWS CLI v2, Tailscale, WireGuard, ufw, spot handler | 220 s |
+| 1 | apt packages, AWS CLI v2, Tailscale, ufw, spot handler | 220 s |
 | 2 | Hermes Agent (node, python, uv, ripgrep, ffmpeg, cua-driver, web-UI build) | 160 s |
 | 3b / 4 | Session Manager plugin, MCP binaries, SSM secrets + config | 15 s |
 
 `packer/` bakes that stack into an AMI, so a spot replacement only has to
-configure the instance (mount `/data`, WireGuard, Tailscale, ufw, secrets,
+configure the instance (mount `/data`, Tailscale, ufw, secrets,
 services) — seconds instead of minutes. The boot script stays the single source
 of truth: Packer runs the same script in bake mode (`HERMES_BAKE=1`), and every
 install step is guarded on "already present", so a boot from the baked AMI skips
@@ -168,8 +141,8 @@ binaries, and the whole Hermes install — `~/.hermes/hermes-agent`, the bundled
 node/python/uv/ripgrep/ffmpeg/cua-driver, and the built web UI.
 
 Never baked: any secret (the SSM values are still fetched at boot), `/data`
-(`HERMES_HOME`, sessions, cron, kanban, the Tailscale node key, WireGuard
-config), the systemd units, `config.yaml` / `.env` / `SOUL.md`, and the EIP
+(`HERMES_HOME`, sessions, cron, kanban, the Tailscale node key), the systemd
+units, `config.yaml` / `.env` / `SOUL.md`, and the EIP
 association. `packer/scripts/cleanup.sh` asserts all of that before
 snapshotting and aborts the build if a credential or a boot-path file is present.
 
@@ -223,10 +196,12 @@ re-bake (and re-run the ASG refresh). Nothing on `/data` is affected.
 - **Spot only**: `on_demand_percentage_above_base_capacity = 0`. Full spot
   drought = agent offline, no on-demand surprise bill (per plan).
 - **EIP** is associated in `user_data`, not by Terraform, so it re-binds after
-  every spot replacement.
+  every spot replacement. It is no longer an inbound endpoint (nothing is
+  exposed); it just keeps the instance's public address stable.
 - **First boot** formats `/data`. Every later boot mounts the existing fs.
-- **Break-glass**: if WireGuard is down, SSM Session Manager still works
-  (`AmazonSSMManagedInstanceCore` is attached).
+- **Access**: SSM Session Manager is the only shell path and Tailscale the only
+  path to the dashboard. Both are outbound-initiated, so no port is ever open and
+  no SSH key is installed.
 
 ## Publishing this repo
 
@@ -237,14 +212,12 @@ Never committed (gitignored): `terraform.tfvars`, `*.tfstate*`, `*.key`,
 `.terraform/`.
 
 Secret handling guarantees:
-- Public keys (SSH, WG client) are not secrets; publishing them is harmless.
-- The WG server private key exists only in SSM, encrypted with a project CMK.
-  It is never in a local file, never in the repo, never in Terraform state.
+- No key material is stored in the repo or in Terraform state: every credential
+  is an SSM `SecureString` parameter created as a shell by Terraform and filled
+  out-of-band.
 - The CMK key policy restricts `kms:Decrypt` to the instance role, and only
-  when called via SSM (`kms:ViaService`). An IAM admin who reads the SSM
+  when called via SSM (`kms:ViaService`). An IAM admin who reads an SSM
   parameter without a separate KMS grant gets ciphertext.
-- On the instance, the WireGuard config lives on a tmpfs mount (`/etc/wireguard`).
-  The private key exists only in RAM and is gone on termination.
 - Terraform state holds no plaintext secret. State is still gitignored because
   it exposes resource attributes (ARNs, IPs) you needn't publish.
 

@@ -34,7 +34,7 @@ resource "aws_iam_role_policy" "instance" {
         ]
         Resource = "*"
       },
-      # EIP association (stable endpoint for WireGuard)
+      # EIP association (stable public IP; retained after the WG retirement)
       {
         Effect = "Allow"
         Action = [
@@ -43,7 +43,7 @@ resource "aws_iam_role_policy" "instance" {
         ]
         Resource = "*"
       },
-      # SSM GetParameter: WireGuard private key (and later, Fireworks API key, MCP creds)
+      # SSM GetParameter: Fireworks API key, MCP + gateway credentials
       {
         Effect = "Allow"
         Action = [
@@ -83,7 +83,7 @@ resource "aws_iam_role_policy" "instance" {
   })
 }
 
-# Break-glass: SSM Session Manager (if WireGuard is down)
+# Shell access: SSM Session Manager (the only interactive path)
 resource "aws_iam_role_policy_attachment" "ssm_managed_instance_core" {
   role       = aws_iam_role.instance.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
