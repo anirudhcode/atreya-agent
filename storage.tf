@@ -25,9 +25,3 @@ resource "aws_eip" "hermes" {
   depends_on = [aws_internet_gateway.hermes]
 }
 
-resource "aws_key_pair" "ssh" {
-  key_name   = "${var.project}-ssh"
-  public_key = var.ssh_public_key
-
-  tags = { Name = "${var.project}-ssh-key" }
-}

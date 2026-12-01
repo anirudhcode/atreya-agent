@@ -62,23 +62,8 @@ variable "data_volume_size" {
   default     = 20
 }
 
-variable "ssh_public_key" {
-  description = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDsuO/Nf+FkJxhK2LSRRRuolcq53db0oPhxg/JE4JEKo anirudhcode@icloud.com"
-  type        = string
-}
-
-variable "wireguard_client_pubkey" {
-  description = "kyJIepr4Z9/5JQh3krcxvqRdM6IBgChrhz3XRXwUYXc="
-  type        = string
-}
-
-variable "wireguard_listen_port" {
-  type    = number
-  default = 51820
-}
-
 variable "hermes_dashboard_password" {
-  description = "Basic-auth password for the Hermes web dashboard (alphanumeric, no shell special chars). Dashboard is reachable only via WireGuard."
+  description = "Basic-auth password for the Hermes web dashboard (alphanumeric, no shell special chars). Dashboard is reachable only via Tailscale."
   type        = string
   sensitive   = true
 }

@@ -56,13 +56,10 @@ fi
 # Nothing from the boot path (Phase 1-4 config) may be present: its presence
 # would mean bake mode fell through into the instance-configuration code.
 for f in \
-  /etc/wireguard/wg0.conf \
   /etc/aws/config \
   /usr/local/bin/atreya-dev-creds \
-  /usr/local/bin/hermes-wireguard-restore \
   /usr/local/bin/hermes-shutdown \
-  /etc/systemd/system/hermes-wireguard-restore.service \
-  /etc/systemd/system/hermes-spot-handler.service \
+    /etc/systemd/system/hermes-spot-handler.service \
   /etc/systemd/system/hermes-dashboard.service \
   /etc/systemd/system/hermes-gateway.service \
   /data/hermes/hermes-home; do
