@@ -39,6 +39,13 @@ install_awscli() {
   rm -rf /tmp/awscliv2.zip /tmp/aws
 }
 
+install_samba() {
+  if command -v smbd >/dev/null 2>&1; then return 0; fi
+  # Serves /data/shared to the owner's Mac over the tailnet (see the shared-folder
+  # block in phase 1). Installed at bake time too, so a boot from a baked AMI skips it.
+  apt-get install -y samba samba-common-bin
+}
+
 install_tailscale() {
   if command -v tailscale >/dev/null 2>&1; then return 0; fi
   # The repo is added by hand instead of `curl install.sh | sh`: the installer
@@ -142,6 +149,7 @@ install_mcp_binaries() {
 if [ "${HERMES_BAKE:-0}" = "1" ]; then
   install_packages
   install_awscli
+  install_samba
   install_tailscale
   install_spot_handler
   install_hermes
@@ -157,6 +165,7 @@ fi
 
 install_packages
 install_awscli
+install_samba
 
 # ---- instance identity (IMDSv2) ----
 TOKEN=$(curl -sX PUT "http://169.254.169.254/latest/api/token" \
@@ -354,6 +363,84 @@ ufw allow "$WG_LISTEN_PORT"/udp
 ufw allow in on wg0
 ufw allow in on tailscale0
 ufw --force enable
+
+# ---- shared folder: SMB export of /data/shared, reachable only over Tailscale ----
+# The folder and the credential live on /data (persistent); the service, its config
+# and the Samba passdb live on the ephemeral root and are re-created every boot.
+# Samba refuses to bind a point-to-point interface (tailscale0 has no broadcast
+# address), so access is restricted by hosts allow/deny instead — backed by ufw
+# (tailnet-only) and by the security group (no ingress rules at all).
+mkdir -p /data/shared
+chown ubuntu:ubuntu /data/shared
+chmod 775 /data/shared
+
+SMB_CRED=/data/hermes/smb-credentials
+if [ ! -s "$SMB_CRED" ]; then
+  umask 077
+  openssl rand -hex 12 > "$SMB_CRED"
+  umask 022
+fi
+chown ubuntu:ubuntu "$SMB_CRED"
+chmod 600 "$SMB_CRED"
+
+cat > /etc/samba/smb.conf <<'SMBCONF'
+[global]
+   workgroup = WORKGROUP
+   server string = hermes-box shared
+   server role = standalone server
+   log file = /var/log/samba/log.%m
+   max log size = 1000
+   logging = file
+
+   # Tailnet + loopback only. 100.64.0.0/10 is the CGNAT range Tailscale uses.
+   hosts allow = 100.64.0.0/10 127.0.0.1 ::1
+   hosts deny = 0.0.0.0/0 ::/0
+
+   # SMB2+ only, no NetBIOS/139.
+   server min protocol = SMB2
+   disable netbios = yes
+   smb ports = 445
+   map to guest = never
+   usershare allow guests = no
+
+   # macOS (Finder) compatibility.
+   fruit:aapl = yes
+
+[shared]
+   comment = Hermes shared folder
+   path = /data/shared
+   browseable = yes
+   read only = no
+   guest ok = no
+   valid users = ubuntu
+   force user = ubuntu
+   force group = ubuntu
+   create mask = 0664
+   force create mode = 0664
+   directory mask = 0775
+   force directory mode = 0775
+   vfs objects = fruit streams_xattr
+   fruit:metadata = stream
+   fruit:resource = stream
+   fruit:posix_rename = yes
+   fruit:encoding = native
+SMBCONF
+
+# Seed/refresh the passdb from the stored credential. Keep the secret out of the
+# traced command line (set -x): pdbedit reads it from a 0600 file, twice.
+SMB_PW_FILE=$(mktemp)
+chmod 600 "$SMB_PW_FILE"
+cat "$SMB_CRED" "$SMB_CRED" > "$SMB_PW_FILE"
+if pdbedit -L 2>/dev/null | grep -q '^ubuntu:'; then
+  pdbedit -r -u ubuntu -t < "$SMB_PW_FILE"
+else
+  pdbedit -a -u ubuntu -t < "$SMB_PW_FILE"
+fi
+rm -f "$SMB_PW_FILE"
+
+systemctl enable smbd
+systemctl restart smbd
+systemctl disable --now nmbd 2>/dev/null || true
 
 # ---- spot interruption handler ----
 install_spot_handler
