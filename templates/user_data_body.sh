@@ -946,6 +946,39 @@ else
     "$HERMES_HOME/config.yaml"
 fi
 
+# ---- AppStorys MCP in config.yaml (idempotent) ----
+# The public AppStorys MCP server, authenticated as the pre-registered
+# `hermes-agent` OAuth client (seeded by apb's `seed_mcp_clients`). Its
+# `redirect_port` must match that client's registered redirect URI.
+# The entry is INSERTED after the `mcp_servers:` line, not appended: the file
+# already ends with top-level blocks, so an appended 2-space key would nest
+# under the wrong parent and fail a strict parse.
+if ! grep -q '^  appstorys:' "$HERMES_HOME/config.yaml" 2>/dev/null; then
+  python3 - "$HERMES_HOME/config.yaml" <<'APPMCP'
+import sys
+
+path = sys.argv[1]
+with open(path) as handle:
+    lines = handle.readlines()
+block = [
+    "  appstorys:\n",
+    "    url: https://mcp.appstorys.com/mcp\n",
+    "    auth: oauth\n",
+    "    oauth:\n",
+    "      client_id: hermes-agent\n",
+    "      redirect_port: 27890\n",
+]
+for index, line in enumerate(lines):
+    if line.rstrip("\n") == "mcp_servers:":
+        lines[index + 1:index + 1] = block
+        break
+else:
+    raise SystemExit("mcp_servers: not found in config.yaml")
+with open(path, "w") as handle:
+    handle.writelines(lines)
+APPMCP
+fi
+
 # ---- Platform config in config.yaml (idempotent) ----
 if ! grep -q 'email:' "$HERMES_HOME/config.yaml" 2>/dev/null; then
   # Add email platform if not present
