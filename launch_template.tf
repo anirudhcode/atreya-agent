@@ -24,8 +24,6 @@ resource "aws_launch_template" "hermes" {
 
   vpc_security_group_ids = [aws_security_group.hermes.id]
 
-  key_name = aws_key_pair.ssh.key_name
-
   block_device_mappings {
     device_name = "/dev/sda1"
 

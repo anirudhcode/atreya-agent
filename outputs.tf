@@ -1,7 +1,3 @@
-output "wireguard_endpoint" {
-  description = "WireGuard endpoint for Mac config (EIP:port)"
-  value       = "${aws_eip.hermes.public_ip}:${var.wireguard_listen_port}"
-}
 
 output "eip" {
   description = "Elastic IP assigned to the instance"

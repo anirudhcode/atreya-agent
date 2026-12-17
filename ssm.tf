@@ -1,26 +1,9 @@
-# WireGuard server private key.
-#
-# Terraform creates the parameter shell only. The real value is pushed
-# out-of-band (see README). Encrypted with the project CMK so only the
-# instance role can decrypt, and only via SSM.
-resource "aws_ssm_parameter" "wg_server_privkey" {
-  name   = "/${var.project}/wireguard/server_private_key"
-  type   = "SecureString"
-  key_id = aws_kms_key.secrets.key_id
-  value  = "PLACEHOLDER_SET_OUT_OF_BAND"
-
-  tags = { Name = "${var.project}-wg-server-privkey" }
-
-  lifecycle {
-    ignore_changes = [value]
-  }
-}
 
 # Fireworks AI inference API key.
 #
-# Same pattern as wireguard/server_private_key: Terraform creates the
-# parameter shell, real value pushed out-of-band.  Instance role already
-# has ssm:GetParameter on /hermes/* and kms:Decrypt on the CMK.
+# Same pattern as the other secrets: Terraform creates the parameter shell,
+# real value pushed out-of-band.  Instance role already has ssm:GetParameter
+# on /hermes/* and kms:Decrypt on the CMK.
 resource "aws_ssm_parameter" "fireworks_api_key" {
   name   = "/${var.project}/fireworks/api_key"
   type   = "SecureString"
