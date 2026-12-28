@@ -382,17 +382,24 @@ if [ "$WAIT" = true ]; then
   done
 fi
 
-# Prune: keep the newest $DATA_SNAPSHOT_RETENTION snapshots. The one just
-# created is the newest, so a pending snapshot is never deleted.
+# Prune: keep only the last $DATA_SNAPSHOT_RETENTION_MIN minutes of snapshots
+# (by StartTime). With a timer snapshot every $DATA_SNAPSHOT_INTERVAL_MIN
+# minutes that is ~4 snapshots and there is always a recent completed one. The
+# snapshot just created is the newest and a pending one is never deleted.
+CUTOFF=$(( $(date -u +%s) - DATA_SNAPSHOT_RETENTION_MIN * 60 ))
 aws ec2 describe-snapshots --owner-ids self \
   --filters "Name=tag:Name,Values=$DATA_SNAPSHOT_TAG" \
-  --query 'reverse(sort_by(Snapshots,&StartTime))[].SnapshotId' --output text \
-  | tr '\t' '\n' \
-  | awk -v keep="$DATA_SNAPSHOT_RETENTION" 'NR>keep && $0 != "" {print}' \
-  | while read -r old; do
-      aws ec2 delete-snapshot --snapshot-id "$old" \
-        && echo "pruned snapshot $old" \
-        || echo "WARNING: could not prune snapshot $old" >&2
+  --query 'sort_by(Snapshots,&StartTime)[].[SnapshotId,StartTime,State]' --output text \
+  | while read -r old started state; do
+      [ -n "$old" ] || continue
+      [ "$old" = "$SNAP_ID" ] && continue
+      [ "$state" = "pending" ] && continue
+      started_ts=$(date -u -d "$started" +%s)
+      if [ "$started_ts" -lt "$CUTOFF" ]; then
+        aws ec2 delete-snapshot --snapshot-id "$old" \
+          && echo "pruned snapshot $old (started $started)" \
+          || echo "WARNING: could not prune snapshot $old" >&2
+      fi
     done
 SNAP
 chmod 755 /usr/local/bin/hermes-data-snapshot
@@ -408,7 +415,7 @@ Type=oneshot
 Environment=AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION
 Environment=DATA_VOLUME_TAG=$DATA_VOLUME_NAME
 Environment=DATA_SNAPSHOT_TAG=$DATA_SNAPSHOT_TAG
-Environment=DATA_SNAPSHOT_RETENTION=$DATA_SNAPSHOT_RETENTION
+Environment=DATA_SNAPSHOT_RETENTION_MIN=$DATA_SNAPSHOT_RETENTION_MIN
 ExecStart=/usr/local/bin/hermes-data-snapshot
 UNIT
 
@@ -437,7 +444,7 @@ AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION
 SHUTDOWN_CMD=systemctl stop hermes
 DATA_VOLUME_TAG=$DATA_VOLUME_NAME
 DATA_SNAPSHOT_TAG=$DATA_SNAPSHOT_TAG
-DATA_SNAPSHOT_RETENTION=$DATA_SNAPSHOT_RETENTION
+DATA_SNAPSHOT_RETENTION_MIN=$DATA_SNAPSHOT_RETENTION_MIN
 EOF
 
 chmod 600 /data/hermes/spot-handler.env

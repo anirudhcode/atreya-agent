@@ -9,7 +9,7 @@ locals {
     DATA_VOLUME_NAME            = local.data_volume_tag
     DATA_SNAPSHOT_TAG           = local.data_snapshot_tag
     DATA_SNAPSHOT_INTERVAL_MIN  = var.data_snapshot_interval_minutes
-    DATA_SNAPSHOT_RETENTION     = var.data_snapshot_retention_count
+    DATA_SNAPSHOT_RETENTION_MIN = var.data_snapshot_retention_minutes
     DATA_SNAPSHOT_WAIT_SEC      = var.data_snapshot_wait_seconds
     DATA_VOLUME_SIZE_GB         = var.data_volume_size
     DATA_VOLUME_INIT_RATE_MIBPS = var.data_volume_initialization_rate_mibps
