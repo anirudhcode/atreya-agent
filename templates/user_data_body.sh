@@ -18,14 +18,15 @@ done
 # ===========================================================================
 
 install_packages() {
-  # libxi6 is required by cua-driver.
+  # libxi6 is required by cua-driver; clamav is the offline malware scanner
+  # (clamscan with its own signatures: no service call, no upload).
   local missing=0 p
-  for p in jq ufw unzip libatomic1 git libxi6; do
+  for p in jq ufw unzip libatomic1 git libxi6 clamav; do
     if ! dpkg -s "$p" >/dev/null 2>&1; then missing=1; fi
   done
   if [ "$missing" = 1 ]; then
     apt-get update
-    apt-get install -y jq ufw unzip libatomic1 git libxi6
+    apt-get install -y jq ufw unzip libatomic1 git libxi6 clamav
   fi
 }
 
