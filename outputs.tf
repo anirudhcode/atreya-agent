@@ -9,14 +9,9 @@ output "asg_name" {
   value       = aws_autoscaling_group.hermes.name
 }
 
-output "data_volume_id" {
-  description = "Persistent /data EBS volume ID (prevent_destroy enabled)"
-  value       = aws_ebs_volume.data.id
-}
-
-output "data_volume_size_gb" {
-  description = "Persistent /data volume size"
-  value       = aws_ebs_volume.data.size
+output "data_snapshot_tag" {
+  description = "Name tag of the /data snapshot lineage the boot restores from"
+  value       = local.data_snapshot_tag
 }
 
 output "spot_queue_url" {

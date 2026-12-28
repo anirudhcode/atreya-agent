@@ -1,8 +1,10 @@
 # Hermes — Phase 1 Infrastructure
 
-Spot-only Graviton instance in `ap-south-1`, single AZ, persistent `/data` EBS
-volume, no inbound access (SSM Session Manager for shell, Tailscale for the
-dashboard), spot-interruption plumbing (EventBridge → SQS + ASG lifecycle hook).
+Spot-only Graviton ASG in `ap-south-1` across three AZs (`ap-south-1b`/`1c`/`1a`,
+`capacity-optimized`), `/data` snapshot-backed (each boot restores the newest
+`hermes-data-snapshot` into a fresh volume in the AZ the ASG chose), no inbound
+access (SSM Session Manager for shell, Tailscale for the dashboard),
+spot-interruption plumbing (EventBridge → SQS + ASG lifecycle hook).
 The Go interruption consumer is Phase 1 step 6 (next).
 
 ## One-time setup
@@ -188,11 +190,14 @@ re-bake (and re-run the ASG refresh). Nothing on `/data` is affected.
 
 ## Notes / decisions baked in
 
-- **Single AZ** (`availability_zone`): forced by the SQLite-on-EBS requirement.
-  Defaults to `ap-south-1b`; moved off `ap-south-1a` after repeated spot
-  `UnfulfillableCapacity` errors. To switch AZ: scale the ASG to 0, snapshot
-  `/data`, `terraform state rm aws_ebs_volume.data` (it's `prevent_destroy`),
-  set `data_snapshot_id` + `availability_zone`, then apply.
+- **Multi-AZ, snapshot-backed `/data`**: the ASG spans `availability_zone` +
+  `extra_availability_zones`. That is only possible because `/data` is no longer
+  a long-lived EBS volume (EBS volumes are AZ-scoped): the durable copy is the
+  newest completed snapshot of the `hermes-data-snapshot` lineage, which is
+  regional. Every boot creates its own volume from it in the launch AZ, and
+  snapshots run on a 15-minute timer plus on spot interruption (the spot
+  handler's `/usr/local/bin/hermes-shutdown`). See "Multi-AZ /data" below for
+  the measured numbers and the one-time migration.
 - **Spot only**: `on_demand_percentage_above_base_capacity = 0`. Full spot
   drought = agent offline, no on-demand surprise bill (per plan).
 - **EIP** is associated in `user_data`, not by Terraform, so it re-binds after
@@ -202,6 +207,77 @@ re-bake (and re-run the ASG refresh). Nothing on `/data` is affected.
 - **Access**: SSM Session Manager is the only shell path and Tailscale the only
   path to the dashboard. Both are outbound-initiated, so no port is ever open and
   no SSH key is installed.
+
+## Multi-AZ /data (snapshot lineage)
+
+EBS volumes are AZ-scoped, so a long-lived data volume pins the ASG to one AZ.
+`/data` is therefore snapshot-backed:
+
+- **Durable copy** = the newest completed snapshot tagged
+  `Name=hermes-data-snapshot` (snapshots are regional).
+- **Boot**: picks the newest snapshot (waits up to `data_snapshot_wait_seconds`,
+  300 s, while it is still `pending` — a volume can only be created from a
+  `completed` snapshot), creates a volume in the launch AZ with
+  `--volume-initialization-rate 300`, attaches it at `/dev/sdf`, mounts it.
+  It **refuses to boot** (`exit 1`) if no usable snapshot exists while
+  `hermes-data` volumes do — the guard against starting on an empty `/data` and
+  writing over the lineage.
+- **Snapshots**: `hermes-data-snapshot.timer` every
+  `data_snapshot_interval_minutes` (15), skipping a round while a snapshot is
+  pending (stacked snapshots queue at 0%) and pruning to
+  `data_snapshot_retention_count` (24) newest; plus the spot handler's
+  `SHUTDOWN_CMD` (`/usr/local/bin/hermes-shutdown`), which stops
+  `hermes-gateway` + `hermes-dashboard`, syncs, snapshots and waits up to 90 s.
+- **Cleanup**: any unattached `hermes-data` volume is deleted at boot.
+
+### Measured (40 GiB gp3, 28 GB used, ap-south-1, 2026-12)
+
+| Step | Time |
+|---|---|
+| `create-snapshot` API call | 0.9–1.05 s |
+| first (full) snapshot → `completed` | 34.1 min (42.9 GB full size) |
+| incremental, ~230 MB changed | 44.3 s |
+| incremental, 100 MB changed | 76.8 s |
+| incremental, near-zero delta | 34.1 s |
+| `create-volume` from snapshot → `available` (any AZ) | 3.5–3.6 s |
+| attach → device node | 3.1 s |
+| mount | 0.02 s |
+| cold (first-touch) read | 22 MB/s (711 MB/s once warm) |
+
+Live write rate on `/data` is ~7 MB/min (~100 MB per 15-minute window). The
+provisioned initialization rate is what keeps the first minutes after a
+replacement fast; it costs ~$0.31 per created volume.
+
+### Migration (one-time, from the single-AZ volume)
+
+1. Snapshot the live volume and tag it:
+   ```sh
+   VOL=$(aws ec2 describe-volumes --region ap-south-1 \
+     --filters Name=tag:Name,Values=hermes-data Name=status,Values=in-use \
+     --query 'Volumes[0].VolumeId' --output text)
+   SNAP=$(aws ec2 create-snapshot --region ap-south-1 --volume-id "$VOL" \
+     --description 'hermes-data seed' \
+     --tag-specifications 'ResourceType=snapshot,Tags=[{Key=Name,Value=hermes-data-snapshot}]' \
+     --query SnapshotId --output text)
+   aws ec2 wait snapshot-completed --region ap-south-1 --snapshot-ids "$SNAP"   # ~35 min
+   ```
+2. Drop the volume from state (the resource is gone from the config and was
+   `prevent_destroy`) and apply — extra AZ subnets, instance-role permissions,
+   wider `vpc_zone_identifier`:
+   ```sh
+   terraform state rm aws_ebs_volume.data
+   terraform apply
+   ```
+   No KMS key-policy change is needed: the ec2 via-service `kms:CreateGrant` /
+   `kms:Decrypt` grants in `iam.tf` were verified against the encrypted volume.
+3. Cycle the ASG so the new instance boots on the seed snapshot:
+   ```sh
+   aws autoscaling start-instance-refresh --region ap-south-1 \
+     --auto-scaling-group-name hermes-asg
+   ```
+4. The old volume (and any other unattached `hermes-data` volume) is deleted by
+   the new boot. Keep the seed snapshot until the new box is confirmed healthy —
+   it is what the next boot restores from.
 
 ## Publishing this repo
 

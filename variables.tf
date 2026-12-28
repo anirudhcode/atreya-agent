@@ -21,13 +21,54 @@ variable "subnet_cidr" {
 }
 
 variable "availability_zone" {
-  description = "Single AZ, pinned to the EBS data volume. ASG launches only here. Changing it requires recreating /data from a snapshot (see README)."
+  description = "Primary AZ (the original public subnet). The ASG may also launch in extra_availability_zones; /data is snapshot-backed so no AZ is pinned to a volume any more."
   type        = string
   default     = "ap-south-1b" # aps1-az3; ap-south-1a (aps1-az1) had poor spot placement scores
 }
 
+variable "extra_availability_zones" {
+  description = <<-EOT
+    Additional AZs for the ASG (spot capacity diversity). Each gets its own
+    public subnet. Valid because /data is no longer an AZ-pinned volume: every
+    boot creates its volume in the AZ it landed in from the newest
+    hermes-data-snapshot snapshot, and snapshots are regional.
+  EOT
+  type        = list(string)
+  default     = ["ap-south-1c", "ap-south-1a"]
+}
+
+variable "data_snapshot_interval_minutes" {
+  description = "Safety-net snapshot cadence for /data (the spot-interruption drain snapshots separately)."
+  type        = number
+  default     = 15
+}
+
+variable "data_snapshot_retention_count" {
+  description = "How many /data snapshots (the hermes-data-snapshot lineage) to keep; older completed ones are pruned."
+  type        = number
+  default     = 24
+}
+
+variable "data_snapshot_wait_seconds" {
+  description = "How long a boot waits for the newest /data snapshot to finish completing before falling back to the newest completed one."
+  type        = number
+  default     = 300
+}
+
+variable "data_volume_initialization_rate_mibps" {
+  description = <<-EOT
+    EBS Provisioned Rate for Volume Initialization (100-300 MiB/s) applied
+    when the boot creates a /data volume from a snapshot. 0 omits it: the
+    volume then initializes lazily and first-touch reads run at ~22 MB/s
+    (measured) until the blocks are warmed. 300 makes the volume fully
+    performant in ~2.5 min and costs ~$0.31 per created volume.
+  EOT
+  type        = number
+  default     = 300
+}
+
 variable "data_snapshot_id" {
-  description = "Snapshot to restore the /data volume from when it is (re)created. Null for an empty volume."
+  description = "DEPRECATED — the /data volume is no longer a Terraform-managed resource. A fresh environment is seeded by tagging one snapshot Name=hermes-data-snapshot (see README, multi-AZ /data)."
   type        = string
   default     = null
 }
@@ -57,9 +98,9 @@ variable "root_volume_size" {
 }
 
 variable "data_volume_size" {
-  description = "Persistent /data volume size in GB"
+  description = "Size of a /data volume created with no snapshot to restore from (a restored volume takes the snapshot's size)."
   type        = number
-  default     = 20
+  default     = 40
 }
 
 variable "hermes_dashboard_password" {
