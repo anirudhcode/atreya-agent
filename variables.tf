@@ -43,10 +43,10 @@ variable "data_snapshot_interval_minutes" {
   default     = 15
 }
 
-variable "data_snapshot_retention_count" {
-  description = "How many /data snapshots (the hermes-data-snapshot lineage) to keep; older completed ones are pruned."
+variable "data_snapshot_retention_minutes" {
+  description = "How long the /data snapshot lineage is kept: snapshots whose StartTime is older than this are pruned. 60 = the last hour."
   type        = number
-  default     = 24
+  default     = 60
 }
 
 variable "data_snapshot_wait_seconds" {

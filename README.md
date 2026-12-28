@@ -225,7 +225,8 @@ EBS volumes are AZ-scoped, so a long-lived data volume pins the ASG to one AZ.
 - **Snapshots**: `hermes-data-snapshot.timer` every
   `data_snapshot_interval_minutes` (15), skipping a round while a snapshot is
   pending (stacked snapshots queue at 0%) and pruning to
-  `data_snapshot_retention_count` (24) newest; plus the spot handler's
+  `data_snapshot_retention_minutes` (60 — the last hour, ~4 snapshots)
+  older than that; plus the spot handler's
   `SHUTDOWN_CMD` (`/usr/local/bin/hermes-shutdown`), which stops
   `hermes-gateway` + `hermes-dashboard`, syncs, snapshots and waits up to 90 s.
 - **Cleanup**: any unattached `hermes-data` volume is deleted at boot.
