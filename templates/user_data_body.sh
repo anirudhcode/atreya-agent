@@ -327,7 +327,7 @@ FIREWORKS_KEY=$(aws ssm get-parameter --name "$FIREWORKS_API_KEY_SSM" \
 if [ ! -f "$HERMES_HOME/config.yaml" ]; then
   cat > "$HERMES_HOME/config.yaml" <<CONF
 model:
-  default: "accounts/fireworks/models/deepseek-v4-flash-0731"
+  default: "accounts/fireworks/models/deepseek-v4p1-flash-1214"
   provider: custom
   base_url: "https://api.fireworks.ai/inference/v1"
   api_key: "$FIREWORKS_KEY"
