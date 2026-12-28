@@ -1,9 +1,15 @@
 resource "aws_autoscaling_group" "hermes" {
-  name = "${var.project}-asg"
-  min_size            = 1
-  max_size            = 1
-  desired_capacity    = 1
-  vpc_zone_identifier = [aws_subnet.public.id] # single AZ, pinned to EBS
+  name             = "${var.project}-asg"
+  min_size         = 1
+  max_size         = 1
+  desired_capacity = 1
+  # Every AZ we have a subnet for. EBS volumes are AZ-scoped, so this is only
+  # possible because /data is snapshot-backed (the boot restores the newest
+  # hermes-data-snapshot into a fresh volume in the AZ the ASG chose).
+  vpc_zone_identifier = concat(
+    [aws_subnet.public.id],
+    [for s in aws_subnet.extra : s.id],
+  )
 
   # Proactively replace instances flagged for rebalance and honor the
   # lifecycle hook during that replacement.

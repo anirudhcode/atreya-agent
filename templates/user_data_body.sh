@@ -168,28 +168,74 @@ INSTANCE_ID=$(imds instance-id)
 AZ=$(imds placement/availability-zone)
 export AWS_DEFAULT_REGION="${AZ%?}"
 
-# ---- attach + mount persistent /data volume ----
-VOL_ID=$(aws ec2 describe-volumes \
-  --filters "Name=tag:Name,Values=$DATA_VOLUME_NAME" \
-            "Name=availability-zone,Values=$AZ" \
-  --query 'Volumes[0].VolumeId' --output text)
+# ---- /data: snapshot-backed, created fresh in THIS AZ on every boot ----
+#
+# EBS volumes are AZ-scoped and cannot be attached across AZs, so a long-lived
+# data volume pins the ASG to one AZ. The durable copy of /data is instead the
+# newest completed snapshot of the $DATA_SNAPSHOT_TAG lineage (snapshots are
+# regional, so any AZ can restore them). Every boot creates its own volume in
+# the AZ the ASG landed in — that is what lets the ASG span AZs.
+#
+# create-snapshot is asynchronous and a volume can only be created from a
+# *completed* snapshot. Snapshots are taken every $DATA_SNAPSHOT_INTERVAL_MIN
+# minutes and on spot interruption; an incremental snapshot of this volume is
+# normally ready within a minute, so the boot waits for the newest one for a
+# bounded time and falls back to the newest completed snapshot if it is not.
+SNAP_LIST=$(aws ec2 describe-snapshots --owner-ids self \
+  --filters "Name=tag:Name,Values=$DATA_SNAPSHOT_TAG" \
+  --query 'reverse(sort_by(Snapshots,&StartTime))[].[SnapshotId,State]' --output text)
 
-[ -n "$VOL_ID" ] && [ "$VOL_ID" != "None" ] || { echo "data volume not found in $AZ"; exit 1; }
+SNAP_ID=""
+while read -r sid sstate; do
+  [ -n "$sid" ] || continue
+  if [ "$sstate" = "pending" ]; then
+    echo "newest /data snapshot $sid is pending; waiting up to ${DATA_SNAPSHOT_WAIT_SEC}s for it to complete"
+    for _ in $(seq 1 $(( DATA_SNAPSHOT_WAIT_SEC / 5 ))); do
+      sleep 5
+      st=$(aws ec2 describe-snapshots --snapshot-ids "$sid" \
+        --query 'Snapshots[0].State' --output text)
+      [ "$st" = "completed" ] && { sstate=completed; break; }
+      [ "$st" = "error" ] && break
+    done
+  fi
+  if [ "$sstate" = "completed" ]; then SNAP_ID="$sid"; break; fi
+done <<< "$SNAP_LIST"
 
-ATTACHED_TO=$(aws ec2 describe-volumes --volume-ids "$VOL_ID" \
-  --query 'Volumes[0].Attachments[0].InstanceId' --output text)
-if [ "$ATTACHED_TO" != "$INSTANCE_ID" ]; then
-  # Old instance may still be releasing the volume after a spot kill: retry.
-  for _ in $(seq 1 30); do
-    STATE=$(aws ec2 describe-volumes --volume-ids "$VOL_ID" \
-      --query 'Volumes[0].State' --output text)
-    if [ "$STATE" = "available" ]; then
-      aws ec2 attach-volume --volume-id "$VOL_ID" \
-        --instance-id "$INSTANCE_ID" --device /dev/sdf && break
-    fi
-    sleep 10
-  done
+if [ -n "$SNAP_ID" ]; then
+  echo "creating the /data volume in $AZ from snapshot $SNAP_ID"
+  # A volume restored from a snapshot initializes lazily: measured first-touch
+  # reads run at ~22 MB/s (vs 711 MB/s warm) until the blocks are pulled from
+  # S3. DATA_VOLUME_INIT_RATE_MIBPS (100-300) provisioned initialization makes
+  # the volume fully performant in ~2.5 min for ~$0.31; 0 disables it.
+  INIT_RATE_ARGS=()
+  if [ -n "${DATA_VOLUME_INIT_RATE_MIBPS:-}" ] && [ "$DATA_VOLUME_INIT_RATE_MIBPS" != "0" ]; then
+    INIT_RATE_ARGS=(--volume-initialization-rate "$DATA_VOLUME_INIT_RATE_MIBPS")
+  fi
+  VOL_ID=$(aws ec2 create-volume --availability-zone "$AZ" --snapshot-id "$SNAP_ID" \
+    --volume-type gp3 --iops 3000 --throughput 125 "${INIT_RATE_ARGS[@]}" \
+    --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=$DATA_VOLUME_NAME}]" \
+    --query 'VolumeId' --output text)
+else
+  # No usable snapshot. A fresh environment has no data at all; a box that
+  # still has hermes-data volumes does — refusing to boot is far safer than
+  # coming up on an empty /data and writing over the lineage.
+  EXISTING=$(aws ec2 describe-volumes \
+    --filters "Name=tag:Name,Values=$DATA_VOLUME_NAME" \
+    --query 'length(Volumes)' --output text)
+  if [ "${EXISTING:-0}" != "0" ]; then
+    echo "ERROR: ${EXISTING} volume(s) tagged $DATA_VOLUME_NAME exist but no completed $DATA_SNAPSHOT_TAG snapshot is usable: seed the snapshot lineage (README, multi-AZ /data) before letting this instance boot" >&2
+    exit 1
+  fi
+  echo "no $DATA_SNAPSHOT_TAG snapshot and no $DATA_VOLUME_NAME volume: fresh environment, creating an empty ${DATA_VOLUME_SIZE_GB} GiB /data volume in $AZ"
+  VOL_ID=$(aws ec2 create-volume --availability-zone "$AZ" --size "$DATA_VOLUME_SIZE_GB" \
+    --volume-type gp3 --iops 3000 --throughput 125 --encrypted \
+    --tag-specifications "ResourceType=volume,Tags=[{Key=Name,Value=$DATA_VOLUME_NAME}]" \
+    --query 'VolumeId' --output text)
 fi
+
+aws ec2 wait volume-available --volume-ids "$VOL_ID"
+aws ec2 attach-volume --volume-id "$VOL_ID" \
+  --instance-id "$INSTANCE_ID" --device /dev/sdf
 
 # On Nitro the device name is virtualized; find it by serial (vol id, no dash).
 SERIAL=$(echo "$VOL_ID" | tr -d '-')
@@ -201,7 +247,7 @@ for _ in $(seq 1 30); do
 done
 [ -n "$DEV" ] || { echo "data volume never appeared"; exit 1; }
 
-# Format only on first ever use.
+# Format only a brand-new empty volume; a restored one carries its filesystem.
 if ! blkid "$DEV" >/dev/null 2>&1; then
   mkfs.ext4 -L hermes-data "$DEV"
 fi
@@ -209,6 +255,20 @@ mkdir -p /data
 mountpoint -q /data || mount "$DEV" /data
 
 chown ubuntu:ubuntu /data
+
+# Volumes from earlier boots are superseded by the snapshot lineage. Delete
+# unattached ones so a leftover can never be picked up and so they stop
+# costing money. (During a replacement the previous volume is still attached
+# for a moment; it is skipped here and caught on the next pass.)
+for ov in $(aws ec2 describe-volumes \
+    --filters "Name=tag:Name,Values=$DATA_VOLUME_NAME" "Name=status,Values=available" \
+    --query 'Volumes[].VolumeId' --output text); do
+  [ -n "$ov" ] || continue
+  [ "$ov" = "$VOL_ID" ] && continue
+  aws ec2 delete-volume --volume-id "$ov" \
+    && echo "deleted superseded /data volume $ov" \
+    || echo "WARNING: could not delete superseded volume $ov" >&2
+done
 
 # Mount /data by its fs label on every boot so it is present early for
 # services (Tailscale, gateways) even on a plain reboot of the same instance.
@@ -263,6 +323,110 @@ ufw default allow outgoing
 ufw allow in on tailscale0
 ufw --force enable
 
+# ---- /data snapshot lineage: periodic timer + interruption drain hook ----
+#
+# /data is NOT a long-lived volume any more (see the /data boot block above):
+# the durable copy is the newest completed snapshot of the
+# $DATA_SNAPSHOT_TAG lineage, and every boot restores from it into the AZ
+# the ASG chose. Two writers keep the lineage current:
+#   * hermes-data-snapshot on a timer ($DATA_SNAPSHOT_INTERVAL_MIN min) — the
+#     safety net for a hard kill that never gets a notice;
+#   * hermes-shutdown (the spot handler's SHUTDOWN_CMD, phase 3) — stop the
+#     writers, snapshot, wait for the snapshot to complete.
+
+cat > /usr/local/bin/hermes-data-snapshot <<'SNAP'
+#!/usr/bin/env bash
+# Snapshot the in-use /data volume into the $DATA_SNAPSHOT_TAG lineage.
+#
+#   hermes-data-snapshot [--wait [SECONDS]]
+#
+# --wait polls until the snapshot is completed (default 90s). A volume can only
+# be created from a *completed* snapshot, so the interruption drain waits.
+# Never stacks snapshots: AWS queues a new snapshot at 0% behind a pending one.
+set -euo pipefail
+
+WAIT=false
+WAIT_SEC=90
+if [ "${1:-}" = "--wait" ]; then
+  WAIT=true
+  [ -n "${2:-}" ] && WAIT_SEC="$2"
+fi
+
+VOL_ID=$(aws ec2 describe-volumes \
+  --filters "Name=tag:Name,Values=$DATA_VOLUME_TAG" "Name=status,Values=in-use" \
+  --query 'Volumes[0].VolumeId' --output text)
+[ -n "$VOL_ID" ] && [ "$VOL_ID" != "None" ] || { echo "no in-use $DATA_VOLUME_TAG volume"; exit 1; }
+
+PENDING=$(aws ec2 describe-snapshots --owner-ids self \
+  --filters "Name=volume-id,Values=$VOL_ID" "Name=status,Values=pending" \
+  --query 'length(Snapshots)' --output text)
+if [ "${PENDING:-0}" != "0" ]; then
+  echo "a snapshot of $VOL_ID is still pending; skipping this round"
+  exit 0
+fi
+
+SNAP_ID=$(aws ec2 create-snapshot --volume-id "$VOL_ID" \
+  --description "hermes /data $(date -u +%FT%TZ)" \
+  --tag-specifications "ResourceType=snapshot,Tags=[{Key=Name,Value=$DATA_SNAPSHOT_TAG}]" \
+  --query 'SnapshotId' --output text)
+echo "created snapshot $SNAP_ID"
+
+if [ "$WAIT" = true ]; then
+  for _ in $(seq 1 $(( WAIT_SEC / 5 ))); do
+    ST=$(aws ec2 describe-snapshots --snapshot-ids "$SNAP_ID" \
+      --query 'Snapshots[0].State' --output text)
+    echo "snapshot $SNAP_ID state=$ST"
+    [ "$ST" = "completed" ] && break
+    [ "$ST" = "error" ] && { echo "snapshot $SNAP_ID failed" >&2; exit 1; }
+    sleep 5
+  done
+fi
+
+# Prune: keep the newest $DATA_SNAPSHOT_RETENTION snapshots. The one just
+# created is the newest, so a pending snapshot is never deleted.
+aws ec2 describe-snapshots --owner-ids self \
+  --filters "Name=tag:Name,Values=$DATA_SNAPSHOT_TAG" \
+  --query 'reverse(sort_by(Snapshots,&StartTime))[].SnapshotId' --output text \
+  | tr '\t' '\n' \
+  | awk -v keep="$DATA_SNAPSHOT_RETENTION" 'NR>keep && $0 != "" {print}' \
+  | while read -r old; do
+      aws ec2 delete-snapshot --snapshot-id "$old" \
+        && echo "pruned snapshot $old" \
+        || echo "WARNING: could not prune snapshot $old" >&2
+    done
+SNAP
+chmod 755 /usr/local/bin/hermes-data-snapshot
+
+cat > /etc/systemd/system/hermes-data-snapshot.service <<UNIT
+[Unit]
+Description=Snapshot /data into the $DATA_SNAPSHOT_TAG lineage
+RequiresMountsFor=/data
+After=local-fs.target
+
+[Service]
+Type=oneshot
+Environment=AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION
+Environment=DATA_VOLUME_TAG=$DATA_VOLUME_NAME
+Environment=DATA_SNAPSHOT_TAG=$DATA_SNAPSHOT_TAG
+Environment=DATA_SNAPSHOT_RETENTION=$DATA_SNAPSHOT_RETENTION
+ExecStart=/usr/local/bin/hermes-data-snapshot
+UNIT
+
+cat > /etc/systemd/system/hermes-data-snapshot.timer <<UNIT
+[Unit]
+Description=Periodic /data snapshot (every $DATA_SNAPSHOT_INTERVAL_MIN minutes)
+
+[Timer]
+OnCalendar=*:0/$DATA_SNAPSHOT_INTERVAL_MIN
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now hermes-data-snapshot.timer
+
 # ---- spot interruption handler ----
 install_spot_handler
 
@@ -271,6 +435,9 @@ QUEUE_URL=$SPOT_QUEUE_URL
 ASG_NAME=$ASG_NAME
 AWS_DEFAULT_REGION=$AWS_DEFAULT_REGION
 SHUTDOWN_CMD=systemctl stop hermes
+DATA_VOLUME_TAG=$DATA_VOLUME_NAME
+DATA_SNAPSHOT_TAG=$DATA_SNAPSHOT_TAG
+DATA_SNAPSHOT_RETENTION=$DATA_SNAPSHOT_RETENTION
 EOF
 
 chmod 600 /data/hermes/spot-handler.env
@@ -676,11 +843,18 @@ systemctl enable hermes-gateway
 systemctl start hermes-gateway 2>/dev/null || true
 
 # ---- update graceful shutdown ----
+# The spot handler runs this on an interruption / rebalance notice: stop the
+# writers so /data is quiescent, then snapshot it and wait briefly for the
+# snapshot to complete so the replacement instance (any AZ) restores the state
+# as of now. The 2-minute spot notice is the deadline, so the wait is short; a
+# snapshot that has not completed by then keeps converging and the boot waits.
 cat > /usr/local/bin/hermes-shutdown <<'SCRIPT'
 #!/bin/bash
-set -euo pipefail
+set -uo pipefail
 systemctl stop hermes-gateway 2>/dev/null || true
 systemctl stop hermes-dashboard 2>/dev/null || true
+sync
+/usr/local/bin/hermes-data-snapshot --wait 90 || true
 SCRIPT
 chmod 755 /usr/local/bin/hermes-shutdown
 

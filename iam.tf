@@ -24,13 +24,21 @@ resource "aws_iam_role_policy" "instance" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [
-      # Volume attachment (first boot: attach /data, find device by serial)
+      # /data is snapshot-backed: the boot creates a volume in this instance's
+      # AZ from the newest snapshot, attaches it, and deletes volumes that were
+      # left behind; the timers/drain script snapshot that volume.
       {
         Effect = "Allow"
         Action = [
           "ec2:AttachVolume",
           "ec2:DescribeVolumes",
           "ec2:DescribeInstances",
+          "ec2:CreateVolume",
+          "ec2:DeleteVolume",
+          "ec2:CreateSnapshot",
+          "ec2:DescribeSnapshots",
+          "ec2:DeleteSnapshot",
+          "ec2:CreateTags",
         ]
         Resource = "*"
       },
@@ -58,6 +66,26 @@ resource "aws_iam_role_policy" "instance" {
           "kms:Decrypt",
         ]
         Resource = aws_kms_key.secrets.arn
+      },
+      # /data volumes are encrypted: creating a volume from an encrypted
+      # snapshot — and snapshotting an encrypted volume — makes EBS take a
+      # grant on the key, so the caller needs kms:CreateGrant + kms:Decrypt via
+      # the EC2 service. A no-op when the key is the AWS-managed aws/ebs key;
+      # if the account's EBS default is a customer-managed key, its key policy
+      # must also allow the instance role (see README).
+      {
+        Effect = "Allow"
+        Action = [
+          "kms:Decrypt",
+          "kms:CreateGrant",
+          "kms:DescribeKey",
+        ]
+        Resource = "*"
+        Condition = {
+          StringEquals = {
+            "kms:ViaService" = "ec2.${var.region}.amazonaws.com"
+          }
+        }
       },
       # Spot interruption: SQS queue polling
       {

@@ -1,21 +1,11 @@
-resource "aws_ebs_volume" "data" {
-  availability_zone = var.availability_zone
-  size              = var.data_volume_size
-  type              = "gp3"
-  encrypted         = true
-  iops              = 3000
-  throughput        = 125
-  snapshot_id       = var.data_snapshot_id
-
-  tags = { Name = "${var.project}-data" }
-
-  lifecycle {
-    prevent_destroy = true
-    # snapshot_id only matters at creation; clearing it later must not
-    # force a replacement.
-    ignore_changes = [snapshot_id]
-  }
-}
+# /data is snapshot-backed, NOT a long-lived EBS volume.
+#
+# EBS volumes are AZ-scoped: one volume pins the ASG to one AZ. The durable copy
+# of /data is the newest completed snapshot of the hermes-data-snapshot lineage,
+# which is regional. Every boot creates a volume from it in the AZ the ASG
+# landed in, then attaches and mounts it; snapshots run on a timer and on spot
+# interruption (see templates/user_data_body.sh). Terraform therefore manages
+# no data volume any more.
 
 resource "aws_eip" "hermes" {
   domain = "vpc"
@@ -24,4 +14,3 @@ resource "aws_eip" "hermes" {
 
   depends_on = [aws_internet_gateway.hermes]
 }
-
